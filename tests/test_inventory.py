@@ -1192,3 +1192,124 @@ def test_lock_and_prunable_reasons_in_details_and_json(repo, tmp_path, monkeypat
     )
     assert synthetic.prunable_reason == "missing\ndir"
     assert synthetic.lock_reason is None
+
+
+def _snapshot_tree(folder: Path) -> dict[str, bytes]:
+    snapshot = {}
+    for entry in sorted(folder.rglob("*")):
+        rel = entry.relative_to(folder).as_posix()
+        if entry.is_file():
+            snapshot[rel] = entry.read_bytes()
+        elif entry.is_dir():
+            snapshot[rel + "/"] = b""
+    return snapshot
+
+
+def test_prune_preview_detects_missing_and_stale_entries_without_mutation(
+    repo, tmp_path
+):
+    from typer.testing import CliRunner
+
+    from klados.cli import app
+    from klados.inventory import prune_preview, prune_preview_many
+
+    root, linked = repo
+    missing_wt = tmp_path / "gone-tree"
+    locked_missing_wt = tmp_path / "locked-gone-tree"
+    run(root, "worktree", "add", "-b", "topic/missing", str(missing_wt))
+    run(root, "worktree", "add", "-b", "topic/locked-missing", str(locked_missing_wt))
+    run(root, "worktree", "lock", "--reason", "keep record", str(locked_missing_wt))
+    shutil.rmtree(missing_wt)
+    shutil.rmtree(locked_missing_wt)
+
+    stale_orphan = root / ".git" / "worktrees" / "stale-orphan"
+    stale_orphan.mkdir(parents=True)
+
+    before = _snapshot_tree(root / ".git")
+
+    entries, errors = prune_preview(root)
+    assert not errors
+    by_entry = {item.entry: item for item in entries}
+    assert set(by_entry) == {
+        f"worktrees/{missing_wt.name}",
+        "worktrees/stale-orphan",
+    }
+
+    missing_item = by_entry[f"worktrees/{missing_wt.name}"]
+    assert Path(missing_item.repo).resolve() == root.resolve()
+    assert (
+        Path(missing_item.metadata_path).resolve()
+        == (root / ".git" / "worktrees" / missing_wt.name).resolve()
+    )
+    assert missing_item.reason == "gitdir file points to non-existent location"
+    assert Path(missing_item.path).resolve() == missing_wt.resolve()
+    assert missing_item.branch == "topic/missing"
+
+    stale_item = by_entry["worktrees/stale-orphan"]
+    assert Path(stale_item.metadata_path).resolve() == stale_orphan.resolve()
+    assert stale_item.reason == "gitdir file does not exist"
+    assert stale_item.path is None
+    assert stale_item.branch is None
+
+    # Running from a linked worktree or across duplicate roots yields the same entries once.
+    linked_entries, linked_errors = prune_preview(linked)
+    assert not linked_errors
+    assert linked_entries == entries
+
+    deduped_entries, deduped_errors = prune_preview_many([root, linked])
+    assert not deduped_errors
+    assert deduped_entries == entries
+
+    runner = CliRunner()
+    preview_res = runner.invoke(
+        app, [str(root), "--prune-preview", "--no-color"], env={"COLUMNS": "512"}
+    )
+    assert preview_res.exit_code == 0, preview_res.output
+    assert "prune preview" in preview_res.output
+    assert "Preview only · nothing pruned" in preview_res.output
+    assert (
+        str((root / ".git" / "worktrees" / missing_wt.name).resolve())
+        in preview_res.output
+    )
+    assert "stale-orphan" in preview_res.output
+
+    clean_res = runner.invoke(
+        app, [str(root), "--clean", "--no-color"], env={"COLUMNS": "512"}
+    )
+    assert clean_res.exit_code == 0, clean_res.output
+    assert "Prunable registry entries" in clean_res.output
+    assert "Preview only · nothing removed" in clean_res.output
+    assert (
+        str((root / ".git" / "worktrees" / missing_wt.name).resolve())
+        in clean_res.output
+    )
+
+    # Zero repository mutations occurred during any preview command.
+    assert _snapshot_tree(root / ".git") == before
+
+
+def test_prune_preview_bare_repository(tmp_path, monkeypatch):
+    from klados.inventory import prune_preview
+
+    workspace = tmp_path / "bare-workspace"
+    workspace.mkdir()
+    bare, _, wt_topic = _init_bare_with_worktrees(
+        workspace, "core", monkeypatch, tmp_path
+    )
+    shutil.rmtree(wt_topic)
+
+    before = _snapshot_tree(bare)
+    entries, errors = prune_preview(workspace)
+    assert not errors
+    assert len(entries) == 1
+    item = entries[0]
+    assert Path(item.repo).resolve() == bare.resolve()
+    assert item.entry == f"worktrees/{wt_topic.name}"
+    assert (
+        Path(item.metadata_path).resolve()
+        == (bare / "worktrees" / wt_topic.name).resolve()
+    )
+    assert item.branch == "codex/bare-topic"
+    assert Path(item.path).resolve() == wt_topic.resolve()
+    assert item.reason == "gitdir file points to non-existent location"
+    assert _snapshot_tree(bare) == before
