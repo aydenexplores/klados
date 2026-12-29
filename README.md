@@ -49,6 +49,7 @@ Run Klados inside a repository or pass one or more repositories or project direc
 | `klados ~/code --stats` | Counts by project and reasons for keeping worktrees |
 | `klados --details` | Paths, commit IDs, bases, upstream tracking, lock/prunable reasons and UTC dates |
 | `klados --merged --base origin/main` | Tips reachable from the local copy of origin/main |
+| `klados --check-squash` | Flag clean unmerged branches whose changes already landed via squash or rebase |
 | `klados --dirty --unmerged` | Worktrees with uncommitted changes and commits ahead of base |
 | `klados --locked` / `--missing` | Locked worktrees or registered checkouts missing on disk |
 | `klados ~/code --repo "app-*" --branch "feat/*"` | Filter by project name (or path) and branch glob patterns |
@@ -72,7 +73,7 @@ Combine filters (`--linked`, `--merged`, `--unmerged`, `--dirty`, `--locked`, `-
 
 ## Reading the dashboard
 
-**Merged** means the worktree's current commit is reachable from the comparison branch. Klados uses the locally recorded `origin/HEAD`, falling back to an unambiguous local `main` or `master` if that symbolic ref is absent. Use `--base` to override it. Klados doesn't run `git fetch`. Refresh your remote-tracking refs yourself when needed. An unknown base blocks cleanup. A squash merge or rebase can leave the original commits unreachable, even if the changes landed.
+**Merged** means the worktree's current commit is reachable from the comparison branch. Klados uses the locally recorded `origin/HEAD`, falling back to an unambiguous local `main` or `master` if that symbolic ref is absent. Use `--base` to override it. Klados doesn't run `git fetch`. Refresh your remote-tracking refs yourself when needed. An unknown base blocks cleanup. A squash merge or rebase can leave the original commits unreachable, even if the changes landed. Pass `--check-squash` to inspect clean unmerged branches using read-only Git plumbing and surface patch-equivalent branches as `squash-merged (review)`; they still require manual review and are never automatic `--remove` candidates.
 
 | Column | Meaning |
 | --- | --- |

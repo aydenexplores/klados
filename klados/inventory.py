@@ -12,7 +12,15 @@ class GitError(RuntimeError):
     pass
 
 
-def git(path, *args, optional=False):
+_SYNTHETIC_IDENTITY = {
+    "GIT_AUTHOR_NAME": "klados",
+    "GIT_AUTHOR_EMAIL": "klados@local",
+    "GIT_COMMITTER_NAME": "klados",
+    "GIT_COMMITTER_EMAIL": "klados@local",
+}
+
+
+def git(path, *args, optional=False, extra_env=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_OPTIONAL_LOCKS="0",
@@ -21,6 +29,8 @@ def git(path, *args, optional=False):
         GIT_NO_REPLACE_OBJECTS="1",
         LC_ALL="C",
     )
+    if extra_env:
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             [
@@ -162,6 +172,7 @@ class Tree:
     ignored: int = 0
     blockers: list[str] = field(default_factory=list)
     merged: bool | None = None
+    squash_merged: bool | None = None
     candidate: bool = False
     primary: bool = False
 
@@ -239,7 +250,37 @@ def head_times(metadata):
             size *= 2
 
 
-def inspect(root, registry, base, record, primary):
+def _all_cherry_applied(output):
+    if not output:
+        return False
+    lines = [line for line in output.splitlines() if line]
+    return bool(lines) and all(line.startswith("- ") for line in lines)
+
+
+def _is_squash_merged(root, base_sha, head):
+    """Detect cherry-picked, rebased, or squash-merged changes without mutating refs."""
+    try:
+        if _all_cherry_applied(git(root, "cherry", base_sha, head, optional=True)):
+            return True
+        ancestor = git(root, "merge-base", base_sha, head, optional=True)
+        if not ancestor:
+            return False
+        squash = git(
+            root,
+            "commit-tree",
+            f"{head}^{{tree}}",
+            "-p",
+            ancestor,
+            "-m",
+            "klados squash check",
+            extra_env=_SYNTHETIC_IDENTITY,
+        )
+        return _all_cherry_applied(git(root, "cherry", base_sha, squash, optional=True))
+    except GitError:
+        return None
+
+
+def inspect(root, registry, base, record, primary, check_squash=False):
     path = Path(record["worktree"])
     ref = record.get("branch", "")
     base_name, base_sha, base_branch, base_blocker = base
@@ -359,6 +400,15 @@ def inspect(root, registry, base, record, primary):
             reasons.append("untracked")
         if tree.ignored:
             reasons.append("ignored")
+        if (
+            check_squash
+            and tree.merged is False
+            and tree.base_sha
+            and "detached" not in reasons
+            and "operation" not in reasons
+            and not (tree.staged or tree.modified or tree.untracked or tree.ignored)
+        ):
+            tree.squash_merged = _is_squash_merged(root, tree.base_sha, tree.head)
         if not reasons:
             if (metadata / "logs" / "refs").exists() or (
                 metadata / "refs" / "worktree"
@@ -389,11 +439,11 @@ def inspect(root, registry, base, record, primary):
     return tree
 
 
-def scan(root, requested=None, linked=False, depth=1):
-    return scan_many([root], requested, linked, depth)
+def scan(root, requested=None, linked=False, depth=1, check_squash=False):
+    return scan_many([root], requested, linked, depth, check_squash=check_squash)
 
 
-def scan_many(roots, requested=None, linked=False, depth=1):
+def scan_many(roots, requested=None, linked=False, depth=1, check_squash=False):
     errors = []
     jobs = []
     seen = set()
@@ -411,7 +461,7 @@ def scan_many(roots, requested=None, linked=False, depth=1):
             base = base_ref(directory, requested)
             seen.add(registry)
             jobs.extend(
-                (main, registry, base, entry, i == 0)
+                (main, registry, base, entry, i == 0, check_squash)
                 for i, entry in enumerate(entries)
                 if i or not linked
             )

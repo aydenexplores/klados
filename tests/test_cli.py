@@ -40,6 +40,7 @@ JSON_WORKTREE_KEYS = {
     "ignored",
     "blockers",
     "merged",
+    "squash_merged",
     "candidate",
     "primary",
     "upstream",
@@ -129,7 +130,7 @@ def assert_json_contract(payload: dict) -> None:
             assert isinstance(val, int) and not isinstance(val, bool)
         for bool_key in ("candidate", "primary"):
             assert isinstance(item[bool_key], bool)
-        for opt_bool_key in ("merged", "upstream_gone"):
+        for opt_bool_key in ("merged", "squash_merged", "upstream_gone"):
             assert item[opt_bool_key] is None or isinstance(item[opt_bool_key], bool)
         assert isinstance(item["blockers"], list)
         assert all(isinstance(b, str) for b in item["blockers"])
@@ -251,6 +252,7 @@ def test_json_schema_contract_across_states(
         ["--branch", "feat/*"],
         ["--sort", "age"],
         ["--reverse"],
+        ["--check-squash"],
     ],
 )
 def test_remove_rejects_incompatible_display_and_filter_flags(
@@ -1078,3 +1080,95 @@ def test_status_and_glob_filters_compose_across_outputs(
         "changed": 1,
         "stale": 0,
     }
+
+
+def test_check_squash_cli_display_and_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_git_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.time, "time", lambda: float(FIXED_NOW))
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+
+    wt_squash = tmp_path / "trees" / "squash"
+    wt_squash.parent.mkdir(parents=True)
+    run_git(repo, "worktree", "add", "-b", "feat/squash-pr", str(wt_squash))
+    (wt_squash / "s1.txt").write_text("one\n")
+    run_git(wt_squash, "add", "s1.txt")
+    run_git(wt_squash, "commit", "-m", "part 1")
+    (wt_squash / "s2.txt").write_text("two\n")
+    run_git(wt_squash, "add", "s2.txt")
+    run_git(wt_squash, "commit", "-m", "part 2")
+
+    wt_locked = tmp_path / "trees" / "locked-squash"
+    run_git(repo, "worktree", "add", "-b", "feat/locked-squash", str(wt_locked))
+    (wt_locked / "l1.txt").write_text("locked\n")
+    run_git(wt_locked, "add", "l1.txt")
+    run_git(wt_locked, "commit", "-m", "locked change")
+    run_git(repo, "worktree", "lock", str(wt_locked))
+
+    wt_unmerged = tmp_path / "trees" / "real-unmerged"
+    run_git(repo, "worktree", "add", "-b", "feat/real-unmerged", str(wt_unmerged))
+    (wt_unmerged / "u1.txt").write_text("unmerged\n")
+    run_git(wt_unmerged, "add", "u1.txt")
+    run_git(wt_unmerged, "commit", "-m", "real unmerged work")
+
+    run_git(repo, "merge", "--squash", "feat/squash-pr")
+    run_git(repo, "commit", "-m", "squash feat/squash-pr")
+    run_git(repo, "merge", "--squash", "feat/locked-squash")
+    run_git(repo, "commit", "-m", "squash feat/locked-squash")
+
+    runner = CliRunner()
+
+    # Default run does not check squash merges
+    default_res = runner.invoke(
+        cli.app, [str(repo), "--no-color"], env={"COLUMNS": "512"}
+    )
+    assert default_res.exit_code == 0, default_res.output
+    assert "squash-merged (review)" not in default_res.output
+
+    # --check-squash displays squash-merged (review) while preserving strict candidate safety
+    squash_res = runner.invoke(
+        cli.app, [str(repo), "--check-squash", "--no-color"], env={"COLUMNS": "512"}
+    )
+    assert squash_res.exit_code == 0, squash_res.output
+    assert "squash-merged (review)" in squash_res.output
+    assert "locked, squash-merged (review)" in squash_res.output
+    assert "0 candidates" in squash_res.output
+
+    clean_res = runner.invoke(
+        cli.app,
+        [str(repo), "--check-squash", "--clean", "--no-color"],
+        env={"COLUMNS": "512"},
+    )
+    assert clean_res.exit_code == 0, clean_res.output
+    assert "No matching worktrees." in clean_res.output
+
+    json_res = runner.invoke(cli.app, [str(repo), "--check-squash", "--json"])
+    assert json_res.exit_code == 0, json_res.output
+    payload = json.loads(json_res.output)
+    assert_json_contract(payload)
+    assert payload["stats"]["candidates"] == 0
+    assert payload["stats"]["unmerged"] == 3
+    by_branch = {row["branch"]: row for row in payload["worktrees"]}
+    assert by_branch["main"]["squash_merged"] is None
+    assert by_branch["feat/squash-pr"]["squash_merged"] is True
+    assert by_branch["feat/squash-pr"]["merged"] is False
+    assert by_branch["feat/squash-pr"]["candidate"] is False
+    assert by_branch["feat/locked-squash"]["squash_merged"] is True
+    assert by_branch["feat/real-unmerged"]["squash_merged"] is False
+
+    md_res = runner.invoke(cli.app, [str(repo), "--check-squash", "--markdown"])
+    assert md_res.exit_code == 0, md_res.output
+    assert "squash-merged (review)" in md_res.stdout
+    assert "locked, squash-merged (review)" in md_res.stdout
+
+    csv_res = runner.invoke(cli.app, [str(repo), "--check-squash", "--csv"])
+    assert csv_res.exit_code == 0, csv_res.output
+    csv_by_branch = {
+        row["branch"]: row for row in csv.DictReader(io.StringIO(csv_res.stdout))
+    }
+    assert csv_by_branch["main"]["squash_merged"] == ""
+    assert csv_by_branch["feat/squash-pr"]["squash_merged"] == "true"
+    assert csv_by_branch["feat/real-unmerged"]["squash_merged"] == "false"
