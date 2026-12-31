@@ -22,7 +22,14 @@ from rich.table import Table
 from rich.text import Text
 
 from . import __version__
-from .inventory import GitError, git, local_upstreams, scan, scan_many
+from .inventory import (
+    GitError,
+    git,
+    local_upstreams,
+    prune_preview_many,
+    scan,
+    scan_many,
+)
 
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 
@@ -291,7 +298,77 @@ def render_markdown(trees, now, detail=False):
     return "\n".join(lines)
 
 
-def render(c, trees, now, days=30, detail=False, summary=False, preview=False):
+def _render_prune_entries(c, prune_entries):
+    for p in prune_entries:
+        c.print(
+            Text.assemble(
+                ("  " + literal(Path(p.repo).name), "bold"),
+                ("  " + literal(p.metadata_path), "cyan"),
+            )
+        )
+        target_info = (
+            f"missing path {literal(p.path)}" if p.path else "missing gitdir target"
+        )
+        branch_info = f"branch {literal(p.branch)}  ·  " if p.branch else ""
+        c.print(
+            Text(
+                f"  {branch_info}{target_info}  ·  {literal(p.reason or 'prunable')}",
+                style="dim",
+            )
+        )
+
+
+def render_prune_preview(c, prune_entries, repo_count: int):
+    c.print()
+    c.print(
+        Text.assemble(
+            ("  klados", "bold cyan"),
+            ("  /  ", "dim"),
+            ("prune preview", "bold"),
+            (
+                f"    {repo_count} repo{'s' if repo_count != 1 else ''}  ·  {len(prune_entries)} entr{'y' if len(prune_entries) == 1 else 'ies'}",
+                "dim",
+            ),
+        )
+    )
+    c.print(Rule(style="dim"))
+    if not prune_entries:
+        c.print("  No prunable worktree entries.", style="dim")
+    else:
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            expand=True,
+            header_style="dim",
+            border_style="dim",
+            padding=(0, 1),
+            collapse_padding=True,
+        )
+        for col in ("Project", "Record", "Branch", "Reason"):
+            table.add_column(col, overflow="fold")
+        for p in prune_entries:
+            table.add_row(
+                Text(literal(Path(p.repo).name), "bold"),
+                Text(literal(p.entry), "cyan"),
+                literal(p.branch) if p.branch else "—",
+                literal(p.reason or "prunable"),
+            )
+        c.print(table)
+        _render_prune_entries(c, prune_entries)
+    c.print(Rule(style="dim"))
+    c.print("  Preview only · nothing pruned", style="dim")
+    c.print()
+
+
+def render(
+    c,
+    trees,
+    now,
+    days=30,
+    detail=False,
+    summary=False,
+    preview=False,
+    prune_entries=None,
+):
     s = stats(trees, now, days)
     c.print()
     c.print(
@@ -455,6 +532,13 @@ def render(c, trees, now, days=30, detail=False, summary=False, preview=False):
                     style="dim",
                 )
             )
+    if preview and prune_entries:
+        c.print()
+        c.print(
+            "  Prunable registry entries (git worktree prune --dry-run --verbose)",
+            style="bold",
+        )
+        _render_prune_entries(c, prune_entries)
     c.print(Rule(style="dim"))
     c.print(
         "  Preview only · nothing removed"
@@ -575,6 +659,36 @@ def matches_filters(
     return True
 
 
+def matches_prune_filters(
+    entry,
+    *,
+    repos: list[str] | None = None,
+    branches: list[str] | None = None,
+) -> bool:
+    """Return True when a prune-preview entry satisfies active repo/branch filters."""
+    if repos and not any(match_repo(entry.repo, pat) for pat in repos):
+        return False
+    if branches and (
+        entry.branch is None
+        or not any(fnmatchcase(entry.branch, pat) for pat in branches)
+    ):
+        return False
+    return True
+
+
+def sort_prune_entries(entries, reverse: bool):
+    ordered = sorted(
+        entries,
+        key=lambda item: (
+            Path(item.repo).name.casefold(),
+            item.repo,
+            item.entry.casefold(),
+            item.entry,
+        ),
+    )
+    return list(reversed(ordered)) if reverse else ordered
+
+
 def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"klados {__version__}")
@@ -631,6 +745,11 @@ def main(
     clean: bool = typer.Option(
         False, "--clean", help="Preview candidate paths without removing anything."
     ),
+    prune_preview: bool = typer.Option(
+        False,
+        "--prune-preview",
+        help="Preview stale .git/worktrees/ entries Git would prune without mutating anything.",
+    ),
     sort: SortKey | None = typer.Option(
         None,
         "--sort",
@@ -675,6 +794,7 @@ def main(
                 csv_out,
                 markdown,
                 clean,
+                prune_preview,
                 summary,
                 safe,
                 stale,
@@ -694,9 +814,38 @@ def main(
             raise GitError("Use --remove separately from display and filter options.")
         if summary and (clean or details):
             raise GitError("Use --stats separately from --clean or --details.")
+        if summary and prune_preview:
+            raise GitError("Use --stats separately from --prune-preview.")
+        if prune_preview and (paths_only or csv_out or markdown):
+            raise GitError(
+                "Use --prune-preview separately from --paths, --csv, or --markdown."
+            )
         roots = [p.resolve() for p in (paths or [Path(".")])]
         if target and len(roots) != 1:
             raise GitError("Use one scan root with --remove.")
+        if prune_preview and not clean and not machine:
+            prune_entries, errors = prune_preview_many(roots, depth)
+            prune_entries = [
+                p
+                for p in prune_entries
+                if matches_prune_filters(p, repos=repo, branches=branch)
+            ]
+            prune_entries = sort_prune_entries(prune_entries, reverse)
+            disable_color = no_color or bool(os.environ.get("NO_COLOR"))
+            render_prune_preview(
+                Console(
+                    color_system=None if disable_color else "auto",
+                    no_color=disable_color,
+                    highlight=False,
+                ),
+                prune_entries,
+                len({p.repo for p in prune_entries}),
+            )
+            for error in errors:
+                typer.echo(literal(error), err=True)
+            if errors:
+                raise typer.Exit(1)
+            return
         trees, errors = scan_many(roots, base, linked, depth)
         now = int(time.time())
         if target:
@@ -704,6 +853,16 @@ def main(
                 raise GitError("Incomplete inventory. Scan a single repository.")
             remove(target, trees, base)
             return
+        prune_entries = []
+        if prune_preview or (clean and not machine):
+            prune_entries, prune_errors = prune_preview_many(roots, depth)
+            errors = list(dict.fromkeys([*errors, *prune_errors]))
+            prune_entries = [
+                p
+                for p in prune_entries
+                if matches_prune_filters(p, repos=repo, branches=branch)
+            ]
+            prune_entries = sort_prune_entries(prune_entries, reverse)
         trees = [
             t
             for t in trees
@@ -727,16 +886,14 @@ def main(
         if machine or details or csv_out:
             local_upstreams(trees)
         if machine:
-            typer.echo(
-                json.dumps(
-                    {
-                        "stats": stats(trees, now, days),
-                        "worktrees": [asdict(t) for t in trees],
-                        "errors": errors,
-                    },
-                    indent=2,
-                )
-            )
+            payload = {
+                "stats": stats(trees, now, days),
+                "worktrees": [asdict(t) for t in trees],
+                "errors": errors,
+            }
+            if prune_preview:
+                payload["prune_preview"] = [asdict(p) for p in prune_entries]
+            typer.echo(json.dumps(payload, indent=2))
         elif paths_only:
             if trees:
                 typer.echo(render_paths(trees))
@@ -764,6 +921,7 @@ def main(
                 details,
                 summary,
                 clean,
+                prune_entries,
             )
             for error in errors:
                 typer.echo(literal(error), err=True)
