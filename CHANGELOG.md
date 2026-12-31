@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add opt-in `--size` disk usage measurement for worktrees without following symlinks or crossing mount points, reporting per-worktree sizes, per-repo totals in `--stats`, reclaimable candidate space in the summary header, and `size_bytes` in `--json` and `--csv`.
 - Add read-only `--prune-preview` (and surface prunable `.git/worktrees/` records in `--clean` and `--prune-preview --json`) via `git worktree prune --dry-run --verbose` without mutating repositories.
 - Add opt-in `--check-squash` detection for squash-merged and patch-equivalent clean unmerged branches using read-only Git plumbing, surfacing `squash-merged (review)` without marking them as removal candidates.
 - Add `--paths` plain-path output, formula-safe `--csv`, and escaped `--markdown` table exports.

@@ -1490,3 +1490,114 @@ def test_check_squash_detects_squash_merge_and_patch_equivalent_without_ref_muta
     assert fallback_by_branch["feat/squash"].squash_merged is None
     assert fallback_by_branch["feat/squash"].candidate is False
     assert fallback_by_branch["feat/cherry"].squash_merged is True
+
+
+def test_measure_size_is_opt_in_and_skips_symlinks_and_mounts(
+    repo, tmp_path, monkeypatch
+):
+    from klados import cli, inventory
+    from klados.inventory import GitError
+
+    root, linked = repo
+    payload = b"a" * 4096
+    cache_dir = linked / "node_modules"
+    cache_dir.mkdir()
+    (cache_dir / "bundle.js").write_bytes(payload)
+
+    # Symlinks to large external content or cycles must never be followed or counted.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "huge.bin").write_bytes(b"z" * (1024 * 1024))
+    (linked / "external-file-link").symlink_to(outside / "huge.bin")
+    (linked / "external-dir-link").symlink_to(outside)
+    (linked / "self-loop").symlink_to(linked)
+
+    # Child mount points must not be traversed.
+    mount_dir = linked / "mounted-volume"
+    mount_dir.mkdir()
+    (mount_dir / "ignored-mount.bin").write_bytes(b"m" * 65536)
+    real_ismount = inventory.os.path.ismount
+    monkeypatch.setattr(
+        inventory.os.path,
+        "ismount",
+        lambda p: Path(p) == mount_dir or real_ismount(p),
+    )
+
+    # Default scan keeps size_bytes=None without walking directories.
+    monkeypatch.setattr(
+        inventory,
+        "_directory_size_bytes",
+        lambda p: pytest.fail("size walk must not run unless measure_size=True"),
+    )
+    default_trees, default_errors = scan(root)
+    assert not default_errors
+    assert all(t.size_bytes is None for t in default_trees)
+    monkeypatch.undo()
+
+    # Re-apply mount patch after undo for the measured scan.
+    monkeypatch.setattr(
+        inventory.os.path,
+        "ismount",
+        lambda p: Path(p) == mount_dir or real_ismount(p),
+    )
+    trees, errors = scan(root, measure_size=True)
+    assert not errors
+    linked_tree = next(t for t in trees if Path(t.path).resolve() == linked.resolve())
+    primary_tree = next(t for t in trees if t.primary)
+
+    expected_linked = (
+        (linked / ".git").stat().st_size
+        + (linked / ".gitignore").stat().st_size
+        + (linked / "file").stat().st_size
+        + len(payload)
+    )
+    assert linked_tree.size_bytes == expected_linked
+    assert primary_tree.size_bytes is not None
+    assert primary_tree.size_bytes > 0
+
+    # Hardlinked files inside the same checkout are counted once.
+    hardlink_target = cache_dir / "bundle-hardlink.js"
+    try:
+        os.link(cache_dir / "bundle.js", hardlink_target)
+    except OSError:
+        pass
+    else:
+        dedup_trees, dedup_errors = scan(root, measure_size=True)
+        assert not dedup_errors
+        dedup_linked = next(
+            t for t in dedup_trees if Path(t.path).resolve() == linked.resolve()
+        )
+        assert dedup_linked.size_bytes == expected_linked
+
+    # Missing worktree stays size_bytes=None.
+    missing_wt = tmp_path / "missing-wt"
+    run(root, "worktree", "add", "-b", "codex/missing-size", str(missing_wt))
+    shutil.rmtree(missing_wt)
+    with_missing, _ = scan(root, measure_size=True)
+    missing_tree = next(t for t in with_missing if t.branch == "codex/missing-size")
+    assert missing_tree.size_bytes is None
+
+    # Unreadable subdirectory during size measurement fails closed and blocks removal.
+    clean_wt = tmp_path / "clean-candidate"
+    run(root, "worktree", "add", "-b", "codex/clean-size", str(clean_wt))
+    real_scandir = inventory.os.scandir
+
+    def failing_scandir(target):
+        if Path(target).resolve() == clean_wt.resolve():
+            raise PermissionError("blocked")
+        return real_scandir(target)
+
+    monkeypatch.setattr(inventory.os, "scandir", failing_scandir)
+    failed_trees, failed_errors = scan(root, measure_size=True)
+    assert any(clean_wt.name in err for err in failed_errors)
+    failed_clean = next(t for t in failed_trees if t.branch == "codex/clean-size")
+    assert failed_clean.size_bytes is None
+    assert "inspection failed" in failed_clean.blockers
+    assert failed_clean.candidate is False
+
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected prompt"))
+    with pytest.raises(GitError):
+        cli.remove(clean_wt, failed_trees, None)
+    assert clean_wt.exists()

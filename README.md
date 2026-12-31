@@ -50,6 +50,7 @@ Run Klados inside a repository or pass one or more repositories or project direc
 | `klados --details` | Paths, commit IDs, bases, upstream tracking, lock/prunable reasons and UTC dates |
 | `klados --merged --base origin/main` | Tips reachable from the local copy of origin/main |
 | `klados --check-squash` | Flag clean unmerged branches whose changes already landed via squash or rebase |
+| `klados --size` | Measure per-worktree disk usage, per-repo totals in `--stats`, and reclaimable candidate space |
 | `klados --dirty --unmerged` | Worktrees with uncommitted changes and commits ahead of base |
 | `klados --locked` / `--missing` | Locked worktrees or registered checkouts missing on disk |
 | `klados ~/code --repo "app-*" --branch "feat/*"` | Filter by project name (or path) and branch glob patterns |
@@ -70,7 +71,7 @@ upstream ref, and all four fields are null when tracking is not configured
 or unavailable. The existing `ahead`/`behind` fields still compare to the
 selected base. Upstream state never changes cleanup eligibility.
 
-Combine filters (`--linked`, `--merged`, `--unmerged`, `--dirty`, `--locked`, `--missing`, `--stale`, `--safe`, and repeatable `--repo` and `--branch` globs) to narrow the report. Use `--sort` (`age`, `ahead`, `behind`, `branch`, `repo`, `files`, `created`) and `--reverse` to reorder results while keeping unknown values last. `--json`, `--paths`, `--csv` and `--markdown` are mutually exclusive export formats. Use `--no-color` (or set `NO_COLOR`) for plain text, and `--version` (`-V`) to print the installed version. No GitHub account, sign-in, database or background service is required.
+Combine filters (`--linked`, `--merged`, `--unmerged`, `--dirty`, `--locked`, `--missing`, `--stale`, `--safe`, and repeatable `--repo` and `--branch` globs) to narrow the report. Use `--sort` (`age`, `ahead`, `behind`, `branch`, `repo`, `files`, `created`) and `--reverse` to reorder results while keeping unknown values last. `--size` opts into measuring checkout disk usage (without following symlinks or crossing mount points) and reporting reclaimable candidate space in the summary header, `--stats`, `--json`, and `--csv`. `--json`, `--paths`, `--csv` and `--markdown` are mutually exclusive export formats. Use `--no-color` (or set `NO_COLOR`) for plain text, and `--version` (`-V`) to print the installed version. No GitHub account, sign-in, database or background service is required.
 
 ## Reading the dashboard
 

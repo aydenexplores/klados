@@ -49,6 +49,7 @@ JSON_WORKTREE_KEYS = {
     "upstream_behind",
     "lock_reason",
     "prunable_reason",
+    "size_bytes",
 }
 
 
@@ -122,6 +123,7 @@ def assert_json_contract(payload: dict) -> None:
             "behind",
             "upstream_ahead",
             "upstream_behind",
+            "size_bytes",
         ):
             val = item[opt_int_key]
             assert val is None or (isinstance(val, int) and not isinstance(val, bool))
@@ -254,6 +256,7 @@ def test_json_schema_contract_across_states(
         ["--sort", "age"],
         ["--reverse"],
         ["--check-squash"],
+        ["--size"],
     ],
 )
 def test_remove_rejects_incompatible_display_and_filter_flags(
@@ -1312,3 +1315,110 @@ def test_check_squash_cli_display_and_exports(
     assert csv_by_branch["main"]["squash_merged"] == ""
     assert csv_by_branch["feat/squash-pr"]["squash_merged"] == "true"
     assert csv_by_branch["feat/real-unmerged"]["squash_merged"] == "false"
+
+
+def test_size_cli_display_stats_and_exports(
+    cli_workspace: dict[str, Path], tmp_path: Path
+) -> None:
+    runner = CliRunner()
+    alpha = cli_workspace["alpha"]
+    active = cli_workspace["active"]
+
+    # Add a second clean candidate with a larger tracked file and ignored cache in active.
+
+    big_candidate = tmp_path / "trees" / "alpha-big-candidate"
+    run_git(alpha, "worktree", "add", "-b", "feat/big-candidate", str(big_candidate))
+    (big_candidate / "artifact.bin").write_bytes(b"b" * 4096)
+    run_git(big_candidate, "add", "artifact.bin")
+    run_git(big_candidate, "commit", "-m", "add artifact")
+    run_git(alpha, "merge", "--ff-only", "feat/big-candidate")
+
+    (active / "ignored").mkdir(exist_ok=True)
+    (active / "ignored" / "deps.bin").write_bytes(b"d" * 8192)
+
+    # Default run without --size does not export size_bytes or reclaimable summary.
+    default_json = runner.invoke(cli.app, [str(alpha), "--json"])
+    assert default_json.exit_code == 0, default_json.output
+    default_payload = json.loads(default_json.output)
+    assert "size_bytes" not in default_payload["stats"]
+    assert "reclaimable_bytes" not in default_payload["stats"]
+    assert all(row["size_bytes"] is None for row in default_payload["worktrees"])
+
+    # --size --json exports per-worktree size_bytes and stats totals.
+    size_json = runner.invoke(cli.app, [str(alpha), "--size", "--json"])
+    assert size_json.exit_code == 0, size_json.output
+    payload = json.loads(size_json.output)
+    assert payload["stats"]["candidates"] == 2
+    assert isinstance(payload["stats"]["size_bytes"], int)
+    assert isinstance(payload["stats"]["reclaimable_bytes"], int)
+
+    by_branch = {row["branch"]: row for row in payload["worktrees"]}
+    expected_reclaimable = (
+        by_branch["feat/merged-quiet"]["size_bytes"]
+        + by_branch["feat/big-candidate"]["size_bytes"]
+    )
+    assert payload["stats"]["reclaimable_bytes"] == expected_reclaimable
+    assert payload["stats"]["size_bytes"] == sum(
+        row["size_bytes"] for row in payload["worktrees"]
+    )
+    assert by_branch["feat/big-candidate"]["size_bytes"] > 4096
+    assert by_branch["feat/ahead-dirty"]["size_bytes"] > 8192
+
+    # Table and --details and --clean show human-readable sizes and reclaimable header.
+    reclaimable_label = cli.format_size(expected_reclaimable)
+    table_res = runner.invoke(
+        cli.app, [str(alpha), "--size", "--no-color"], env={"COLUMNS": "512"}
+    )
+    assert table_res.exit_code == 0, table_res.output
+    assert f"{reclaimable_label} reclaimable" in table_res.output
+    assert (
+        cli.format_size(by_branch["feat/big-candidate"]["size_bytes"])
+        in table_res.output
+    )
+
+    details_res = runner.invoke(
+        cli.app,
+        [str(alpha), "--size", "--details", "--no-color"],
+        env={"COLUMNS": "512"},
+    )
+    assert details_res.exit_code == 0, details_res.output
+    assert (
+        f"size {cli.format_size(by_branch['feat/big-candidate']['size_bytes'])}"
+        in details_res.output
+    )
+
+    clean_res = runner.invoke(
+        cli.app,
+        [str(alpha), "--size", "--clean", "--no-color"],
+        env={"COLUMNS": "512"},
+    )
+    assert clean_res.exit_code == 0, clean_res.output
+    assert f"{reclaimable_label} reclaimable" in clean_res.output
+
+    # --stats --size shows per-repo Size column and reclaimable header.
+    stats_res = runner.invoke(
+        cli.app,
+        [str(alpha), "--stats", "--size", "--no-color"],
+        env={"COLUMNS": "512"},
+    )
+    assert stats_res.exit_code == 0, stats_res.output
+    assert "Size" in stats_res.output
+    assert cli.format_size(payload["stats"]["size_bytes"]) in stats_res.output
+    assert f"{reclaimable_label} reclaimable" in stats_res.output
+
+    # --size --csv and --size --markdown include size data.
+    csv_res = runner.invoke(cli.app, [str(alpha), "--size", "--csv"])
+    assert csv_res.exit_code == 0, csv_res.output
+    csv_by_branch = {
+        row["branch"]: row for row in csv.DictReader(io.StringIO(csv_res.stdout))
+    }
+    assert csv_by_branch["feat/big-candidate"]["size_bytes"] == str(
+        by_branch["feat/big-candidate"]["size_bytes"]
+    )
+
+    md_res = runner.invoke(cli.app, [str(alpha), "--size", "--markdown"])
+    assert md_res.exit_code == 0, md_res.output
+    assert "| Size |" in md_res.stdout
+    assert (
+        cli.format_size(by_branch["feat/big-candidate"]["size_bytes"]) in md_res.stdout
+    )
