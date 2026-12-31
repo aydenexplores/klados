@@ -55,7 +55,8 @@ Run Klados inside a repository or pass one or more repositories or project direc
 | `klados ~/code --repo "app-*" --branch "feat/*"` | Filter by project name (or path) and branch glob patterns |
 | `klados --stale --days 14` | Worktrees with no recorded HEAD activity for at least two weeks |
 | `klados --safe` | Clean, merged linked checkouts that pass the inventory checks |
-| `klados ~/code --linked --stale --clean` | Paths of quiet candidates, without removing anything |
+| `klados ~/code --linked --stale --clean` | Paths of quiet candidates and prunable registry entries, without removing anything |
+| `klados ~/code --prune-preview` | Read-only `git worktree prune --dry-run --verbose` preview for missing/stale `.git/worktrees/` records |
 | `klados ~/code --paths` | One worktree path per line for shell pipelines (`fzf`, `xargs`) |
 | `klados ~/code --csv` | Formula-safe CSV inventory for spreadsheets |
 | `klados ~/code --markdown` | GitHub-flavored Markdown table (add `--details` for paths and metadata) |
@@ -94,7 +95,7 @@ klados --clean
 klados --remove "/absolute/path/to/linked-checkout"
 ```
 
-Klados requires an interactive terminal and asks you to type the full path. Use at most one scan root with `--remove`. It checks the worktree and base again before invoking [git worktree remove](https://git-scm.com/docs/git-worktree) without force. It never deletes the branch or runs a bulk prune.
+Klados requires an interactive terminal and asks you to type the full path. Use at most one scan root with `--remove`. It checks the worktree and base again before invoking [git worktree remove](https://git-scm.com/docs/git-worktree) without force. It never deletes the branch or runs a bulk prune. When linked checkout directories were deleted manually, `--clean` and `--prune-preview` (optionally with `--json`) surface the read-only `git worktree prune --dry-run --verbose` entries without mutating Git's registry.
 
 Primary, detached, locked, missing, unmerged and dirty trees stay protected. Checks also cover ignored content, in-progress Git operations, special index entries and the current working directory. The final filesystem check can reject additional cases such as empty directories and symlinks.
 

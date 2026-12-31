@@ -20,7 +20,7 @@ _SYNTHETIC_IDENTITY = {
 }
 
 
-def git(path, *args, optional=False, extra_env=None):
+def git(path, *args, optional=False, combine_output=False, extra_env=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_OPTIONAL_LOCKS="0",
@@ -60,6 +60,13 @@ def git(path, *args, optional=False, extra_env=None):
         if optional and proc.returncode in {1, 128}:
             return None
         raise GitError(f"git {args[0]} failed in {path} (exit {proc.returncode})")
+    if combine_output:
+        parts = [
+            os.fsdecode(part.removesuffix(b"\n"))
+            for part in (proc.stdout, proc.stderr)
+            if part
+        ]
+        return "\n".join(parts)
     return os.fsdecode(proc.stdout.removesuffix(b"\n"))
 
 
@@ -182,6 +189,16 @@ class Tree:
     upstream_behind: int | None = None
     lock_reason: str | None = None
     prunable_reason: str | None = None
+
+
+@dataclass
+class PruneEntry:
+    repo: str
+    entry: str
+    metadata_path: str
+    reason: str
+    path: str | None = None
+    branch: str | None = None
 
 
 def local_upstreams(trees):
@@ -439,13 +456,9 @@ def inspect(root, registry, base, record, primary, check_squash=False):
     return tree
 
 
-def scan(root, requested=None, linked=False, depth=1, check_squash=False):
-    return scan_many([root], requested, linked, depth, check_squash=check_squash)
-
-
-def scan_many(roots, requested=None, linked=False, depth=1, check_squash=False):
+def _discover_repos(roots, depth=1):
     errors = []
-    jobs = []
+    repos = []
     seen = set()
     for directory in (
         directory for root in roots for directory in discover(root, depth)
@@ -458,8 +471,102 @@ def scan_many(roots, requested=None, linked=False, depth=1, check_squash=False):
                 records(git(directory, "worktree", "list", "--porcelain", "-z"))
             )
             main = Path(entries[0]["worktree"])
-            base = base_ref(directory, requested)
             seen.add(registry)
+            repos.append((directory, main, registry, entries))
+        except (OSError, GitError) as exc:
+            errors.append(str(exc))
+    return repos, errors
+
+
+def _prune_target_path(metadata_dir: Path) -> str | None:
+    """Return the checkout path recorded in a worktree metadata gitdir file."""
+    try:
+        raw = os.fsdecode((metadata_dir / "gitdir").read_bytes().rstrip(b"\r\n"))
+    except OSError:
+        return None
+    if not raw:
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        target = Path(os.path.normpath(str(metadata_dir / target)))
+    if target.name == ".git":
+        return str(target.parent)
+    return str(target)
+
+
+def _prune_branch(metadata_dir: Path) -> str | None:
+    """Return the branch name or detached marker from a metadata HEAD file."""
+    try:
+        raw = os.fsdecode((metadata_dir / "HEAD").read_bytes().rstrip(b"\r\n"))
+    except OSError:
+        return None
+    if raw.startswith("ref: "):
+        ref = raw.removeprefix("ref: ").strip()
+        return ref.removeprefix("refs/heads/") or None
+    if raw:
+        return "(detached)"
+    return None
+
+
+def prune_entries_for_repo(main: Path, registry: Path) -> list[PruneEntry]:
+    """Collect read-only git worktree prune --dry-run --verbose entries."""
+    output = git(
+        main,
+        "worktree",
+        "prune",
+        "--dry-run",
+        "--verbose",
+        combine_output=True,
+    )
+    found = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith("Removing "):
+            continue
+        body = line.removeprefix("Removing ")
+        entry, sep, reason = body.partition(": ")
+        if not sep:
+            entry, reason = body, ""
+        metadata_dir = registry / entry
+        found.append(
+            PruneEntry(
+                repo=str(main),
+                entry=entry,
+                metadata_path=str(metadata_dir),
+                reason=reason,
+                path=_prune_target_path(metadata_dir),
+                branch=_prune_branch(metadata_dir),
+            )
+        )
+    return found
+
+
+def prune_preview(root, depth=1):
+    return prune_preview_many([root], depth)
+
+
+def prune_preview_many(roots, depth=1):
+    """Collect read-only prune-preview entries across all discovered repositories."""
+    repos, errors = _discover_repos(roots, depth)
+    entries = []
+    for _, main, registry, _ in repos:
+        try:
+            entries.extend(prune_entries_for_repo(main, registry))
+        except (OSError, GitError) as exc:
+            errors.append(str(exc))
+    return entries, errors
+
+
+def scan(root, requested=None, linked=False, depth=1, check_squash=False):
+    return scan_many([root], requested, linked, depth, check_squash=check_squash)
+
+
+def scan_many(roots, requested=None, linked=False, depth=1, check_squash=False):
+    repos, errors = _discover_repos(roots, depth)
+    jobs = []
+    for directory, main, registry, entries in repos:
+        try:
+            base = base_ref(directory, requested)
             jobs.extend(
                 (main, registry, base, entry, i == 0, check_squash)
                 for i, entry in enumerate(entries)

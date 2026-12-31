@@ -238,6 +238,7 @@ def test_json_schema_contract_across_states(
         ["--markdown"],
         ["--json"],
         ["--clean"],
+        ["--prune-preview"],
         ["--stats"],
         ["--safe"],
         ["--stale"],
@@ -1080,6 +1081,145 @@ def test_status_and_glob_filters_compose_across_outputs(
         "changed": 1,
         "stale": 0,
     }
+
+
+def test_prune_preview_cli_modes_filters_and_validation(
+    cli_workspace: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    runner = CliRunner()
+    workspace = cli_workspace["workspace"]
+    alpha = cli_workspace["alpha"]
+
+    # Incompatible flag combinations fail closed.
+    stats_res = runner.invoke(cli.app, [str(alpha), "--stats", "--prune-preview"])
+    assert stats_res.exit_code == 1
+    assert "Use --stats separately from --prune-preview." in stats_res.stderr
+
+    for export_flag in ("--paths", "--csv", "--markdown"):
+        bad_export = runner.invoke(
+            cli.app, [str(alpha), "--prune-preview", export_flag]
+        )
+        assert bad_export.exit_code == 1
+        assert (
+            "Use --prune-preview separately from --paths, --csv, or --markdown."
+            in bad_export.stderr
+        )
+
+    # Empty prune preview renders cleanly with zero entries.
+    empty_preview = runner.invoke(
+        cli.app, [str(alpha), "--prune-preview", "--no-color"], env={"COLUMNS": "140"}
+    )
+    assert empty_preview.exit_code == 0, empty_preview.output
+    assert "No prunable worktree entries." in empty_preview.output
+    assert "Preview only · nothing pruned" in empty_preview.output
+
+    # Create missing worktree in alpha and a second repo beta with a stale record.
+    alpha_gone = tmp_path / "trees" / "alpha-gone"
+    run_git(alpha, "worktree", "add", "-b", "feat/gone-branch", str(alpha_gone))
+    shutil.rmtree(alpha_gone)
+
+    beta = workspace / "beta"
+    init_repo(beta, commit_date="2027-01-01T00:00:00Z")
+    beta_gone = tmp_path / "trees" / "beta-gone"
+    run_git(beta, "worktree", "add", "-b", "fix/beta-gone", str(beta_gone))
+    shutil.rmtree(beta_gone)
+
+    # Plain --json preserves the existing top-level contract without prune_preview.
+    plain_json = json.loads(runner.invoke(cli.app, [str(workspace), "--json"]).output)
+    assert set(plain_json) == JSON_TOP_KEYS
+
+    # --prune-preview --json includes prune_preview entries alongside inventory.
+    preview_json_res = runner.invoke(
+        cli.app, [str(workspace), "--prune-preview", "--json"]
+    )
+    assert preview_json_res.exit_code == 0, preview_json_res.output
+    preview_payload = json.loads(preview_json_res.output)
+    assert set(preview_payload) == JSON_TOP_KEYS | {"prune_preview"}
+    assert [
+        (Path(item["repo"]).name, item["entry"], item["branch"])
+        for item in preview_payload["prune_preview"]
+    ] == [
+        ("alpha", "worktrees/alpha-gone", "feat/gone-branch"),
+        ("beta", "worktrees/beta-gone", "fix/beta-gone"),
+    ]
+    for item in preview_payload["prune_preview"]:
+        assert set(item) == {
+            "repo",
+            "entry",
+            "metadata_path",
+            "reason",
+            "path",
+            "branch",
+        }
+        assert item["reason"] == "gitdir file points to non-existent location"
+        assert Path(item["metadata_path"]).is_dir()
+
+    # --repo, --branch, and --reverse filter and order prune preview entries.
+    filtered_json = json.loads(
+        runner.invoke(
+            cli.app,
+            [
+                str(workspace),
+                "--prune-preview",
+                "--repo",
+                "beta",
+                "--branch",
+                "fix/*",
+                "--json",
+            ],
+        ).output
+    )
+    assert [item["entry"] for item in filtered_json["prune_preview"]] == [
+        "worktrees/beta-gone"
+    ]
+
+    reversed_json = json.loads(
+        runner.invoke(
+            cli.app, [str(workspace), "--prune-preview", "--reverse", "--json"]
+        ).output
+    )
+    assert [item["entry"] for item in reversed_json["prune_preview"]] == [
+        "worktrees/beta-gone",
+        "worktrees/alpha-gone",
+    ]
+
+    # --clean surfaces prunable registry entries for missing worktrees without mutating.
+    clean_res = runner.invoke(
+        cli.app, [str(workspace), "--clean", "--no-color"], env={"COLUMNS": "512"}
+    )
+    assert clean_res.exit_code == 0, clean_res.output
+    assert "cleanup preview" in clean_res.output
+    assert "Prunable registry entries" in clean_res.output
+    assert "gitdir file points to non-existent location" in clean_res.output
+    assert (
+        str((alpha / ".git" / "worktrees" / "alpha-gone").resolve()) in clean_res.output
+    )
+    assert "Preview only · nothing removed" in clean_res.output
+    assert (alpha / ".git" / "worktrees" / "alpha-gone").is_dir()
+    assert (beta / ".git" / "worktrees" / "beta-gone").is_dir()
+
+    # Broken repository in workspace exits 1 and deduplicates errors in --prune-preview --json.
+    broken = workspace / "broken"
+    (broken / ".git").mkdir(parents=True)
+    partial_json_res = runner.invoke(
+        cli.app, [str(workspace), "--prune-preview", "--json"]
+    )
+    assert partial_json_res.exit_code == 1
+    partial_payload = json.loads(partial_json_res.output)
+    assert len(partial_payload["errors"]) == 1
+    assert len(partial_payload["prune_preview"]) == 2
+
+    partial_text_res = runner.invoke(
+        cli.app,
+        [str(workspace), "--prune-preview", "--no-color"],
+        env={"COLUMNS": "512"},
+    )
+    assert partial_text_res.exit_code == 1
+    assert "alpha-gone" in partial_text_res.stdout
+    assert "failed in" in partial_text_res.stderr
 
 
 def test_check_squash_cli_display_and_exports(
