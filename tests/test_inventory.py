@@ -1313,3 +1313,180 @@ def test_prune_preview_bare_repository(tmp_path, monkeypatch):
     assert Path(item.path).resolve() == wt_topic.resolve()
     assert item.reason == "gitdir file points to non-existent location"
     assert _snapshot_tree(bare) == before
+
+
+def test_check_squash_detects_squash_merge_and_patch_equivalent_without_ref_mutations(
+    repo, tmp_path, monkeypatch
+):
+    from klados import cli, inventory
+    from klados.inventory import GitError
+
+    root, linked = repo
+    run(root, "worktree", "remove", str(linked))
+
+    # 1. Squash-merged multi-commit branch while main moves ahead
+    wt_squash = tmp_path / "wt-squash"
+    run(root, "worktree", "add", "-b", "feat/squash", str(wt_squash))
+    (wt_squash / "a.txt").write_text("alpha\n")
+    run(wt_squash, "add", "a.txt")
+    run(wt_squash, "commit", "-m", "add a")
+    (wt_squash / "b.txt").write_text("beta\n")
+    run(wt_squash, "add", "b.txt")
+    run(wt_squash, "commit", "-m", "add b")
+
+    # 2. Cherry-picked / rebased multi-commit branch
+    wt_cherry = tmp_path / "wt-cherry"
+    run(root, "worktree", "add", "-b", "feat/cherry", str(wt_cherry))
+    (wt_cherry / "c.txt").write_text("charlie\n")
+    run(wt_cherry, "add", "c.txt")
+    run(wt_cherry, "commit", "-m", "add c")
+    cherry_1 = run(wt_cherry, "rev-parse", "HEAD")
+    (wt_cherry / "d.txt").write_text("delta\n")
+    run(wt_cherry, "add", "d.txt")
+    run(wt_cherry, "commit", "-m", "add d")
+    cherry_2 = run(wt_cherry, "rev-parse", "HEAD")
+
+    # 3. Partially cherry-picked branch (must stay False)
+    wt_partial = tmp_path / "wt-partial"
+    run(root, "worktree", "add", "-b", "feat/partial", str(wt_partial))
+    (wt_partial / "e.txt").write_text("echo\n")
+    run(wt_partial, "add", "e.txt")
+    run(wt_partial, "commit", "-m", "add e")
+    partial_1 = run(wt_partial, "rev-parse", "HEAD")
+    (wt_partial / "f.txt").write_text("foxtrot\n")
+    run(wt_partial, "add", "f.txt")
+    run(wt_partial, "commit", "-m", "add f")
+
+    # 4. Genuinely unmerged branch (must stay False)
+    wt_unmerged = tmp_path / "wt-unmerged"
+    run(root, "worktree", "add", "-b", "feat/unmerged", str(wt_unmerged))
+    (wt_unmerged / "g.txt").write_text("golf\n")
+    run(wt_unmerged, "add", "g.txt")
+    run(wt_unmerged, "commit", "-m", "add g")
+
+    # 5. Squash-merged branch with additional follow-up commit (must stay False)
+    wt_extra = tmp_path / "wt-extra"
+    run(root, "worktree", "add", "-b", "feat/extra-after-squash", str(wt_extra))
+    (wt_extra / "h.txt").write_text("hotel\n")
+    run(wt_extra, "add", "h.txt")
+    run(wt_extra, "commit", "-m", "add h")
+
+    # 6. Dirty squash-merged branch (must stay None)
+    wt_dirty = tmp_path / "wt-dirty"
+    run(root, "worktree", "add", "-b", "feat/dirty-squash", str(wt_dirty))
+    (wt_dirty / "i.txt").write_text("india\n")
+    run(wt_dirty, "add", "i.txt")
+    run(wt_dirty, "commit", "-m", "add i")
+
+    # 7. Orphan branch with no common ancestor (must stay False)
+    wt_orphan = tmp_path / "wt-orphan"
+    run(root, "worktree", "add", "--orphan", "-b", "feat/orphan", str(wt_orphan))
+    (wt_orphan / "orphan.txt").write_text("orphan\n")
+    run(wt_orphan, "add", "orphan.txt")
+    run(wt_orphan, "commit", "-m", "orphan init")
+
+    # 8. True merged branch (must stay squash_merged=None, candidate=True)
+    wt_merged = tmp_path / "wt-merged"
+    run(root, "worktree", "add", "-b", "feat/true-merged", str(wt_merged))
+
+    # Advance main with unrelated commit, squash-merges, and cherry-picks
+    (root / "main-only.txt").write_text("main\n")
+    run(root, "add", "main-only.txt")
+    run(root, "commit", "-m", "unrelated main commit")
+
+    run(root, "merge", "--squash", "feat/squash")
+    run(root, "commit", "-m", "squash feat/squash")
+    run(root, "cherry-pick", cherry_1, cherry_2)
+    run(root, "cherry-pick", partial_1)
+    run(root, "merge", "--squash", "feat/extra-after-squash")
+    run(root, "commit", "-m", "squash feat/extra-after-squash")
+    run(root, "merge", "--squash", "feat/dirty-squash")
+    run(root, "commit", "-m", "squash feat/dirty-squash")
+
+    # Add follow-up commit to wt_extra and dirty change to wt_dirty
+    (wt_extra / "h2.txt").write_text("hotel-2\n")
+    run(wt_extra, "add", "h2.txt")
+    run(wt_extra, "commit", "-m", "post-squash work")
+    (wt_dirty / "i.txt").write_text("modified locally\n")
+
+    # Default scan leaves squash_merged=None
+    default_trees, default_errors = scan(root)
+    assert not default_errors
+    assert all(t.squash_merged is None for t in default_trees)
+
+    refs_before = run(root, "show-ref")
+    head_before = run(root, "rev-parse", "HEAD")
+    statuses_before = {
+        wt: run(wt, "status", "--porcelain")
+        for wt in (
+            root,
+            wt_squash,
+            wt_cherry,
+            wt_partial,
+            wt_unmerged,
+            wt_extra,
+            wt_dirty,
+            wt_orphan,
+            wt_merged,
+        )
+    }
+
+    trees, errors = scan(root, check_squash=True)
+    assert not errors
+    assert run(root, "show-ref") == refs_before
+    assert run(root, "rev-parse", "HEAD") == head_before
+    for wt, before_status in statuses_before.items():
+        assert run(wt, "status", "--porcelain") == before_status
+
+    by_branch = {t.branch: t for t in trees}
+    assert by_branch["feat/squash"].squash_merged is True
+    assert by_branch["feat/squash"].merged is False
+    assert by_branch["feat/squash"].candidate is False
+    assert "unmerged" in by_branch["feat/squash"].blockers
+
+    assert by_branch["feat/cherry"].squash_merged is True
+    assert by_branch["feat/cherry"].merged is False
+    assert by_branch["feat/cherry"].candidate is False
+
+    assert by_branch["feat/partial"].squash_merged is False
+    assert by_branch["feat/partial"].candidate is False
+
+    assert by_branch["feat/unmerged"].squash_merged is False
+    assert by_branch["feat/unmerged"].candidate is False
+
+    assert by_branch["feat/extra-after-squash"].squash_merged is False
+    assert by_branch["feat/extra-after-squash"].candidate is False
+
+    assert by_branch["feat/dirty-squash"].squash_merged is None
+    assert by_branch["feat/dirty-squash"].candidate is False
+
+    assert by_branch["feat/orphan"].squash_merged is False
+    assert by_branch["feat/orphan"].candidate is False
+
+    assert by_branch["feat/true-merged"].squash_merged is None
+    assert by_branch["feat/true-merged"].merged is True
+    assert by_branch["feat/true-merged"].candidate is True
+
+    # Removal remains strictly blocked for squash-merged worktrees
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected prompt"))
+    with pytest.raises(GitError):
+        cli.remove(wt_squash, trees, None)
+    assert wt_squash.exists()
+
+    # Failure in commit-tree leaves squash_merged=None without failing inventory
+    real_git = inventory.git
+
+    def failing_commit_tree(path, *args, **kwargs):
+        if args[0] == "commit-tree":
+            raise GitError("read-only object store")
+        return real_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(inventory, "git", failing_commit_tree)
+    fallback_trees, fallback_errors = scan(root, check_squash=True)
+    assert not fallback_errors
+    fallback_by_branch = {t.branch: t for t in fallback_trees}
+    assert fallback_by_branch["feat/squash"].squash_merged is None
+    assert fallback_by_branch["feat/squash"].candidate is False
+    assert fallback_by_branch["feat/cherry"].squash_merged is True

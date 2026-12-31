@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add read-only `--prune-preview` (and surface prunable `.git/worktrees/` records in `--clean` and `--prune-preview --json`) via `git worktree prune --dry-run --verbose` without mutating repositories.
+- Add opt-in `--check-squash` detection for squash-merged and patch-equivalent clean unmerged branches using read-only Git plumbing, surfacing `squash-merged (review)` without marking them as removal candidates.
 - Add `--paths` plain-path output, formula-safe `--csv`, and escaped `--markdown` table exports.
 - Add `--sort` (`age`, `ahead`, `behind`, `branch`, `repo`, `files`, `created`) and `--reverse` ordering options with deterministic tie-breaking and `None`-last placement.
 - Add `--dirty`, `--unmerged`, `--locked`, and `--missing` status filters plus repeatable `--repo` and `--branch` glob filters across table, `--stats`, `--clean`, and `--json` outputs.

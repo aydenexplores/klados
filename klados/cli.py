@@ -117,12 +117,18 @@ def date(stamp):
     return datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m-%d") if stamp else "—"
 
 
+def _blocker_labels(tree):
+    if not tree.squash_merged:
+        return tree.blockers
+    return ["squash-merged (review)" if b == "unmerged" else b for b in tree.blockers]
+
+
 def reason_text(tree):
     if tree.candidate:
         return "candidate"
     if tree.primary and "inspection failed" not in tree.blockers:
         return "primary"
-    return ", ".join(tree.blockers)
+    return ", ".join(_blocker_labels(tree))
 
 
 def reason(tree):
@@ -130,7 +136,9 @@ def reason(tree):
         return Text("candidate", "bold green")
     if tree.primary and "inspection failed" not in tree.blockers:
         return Text("primary", "dim")
-    return Text(", ".join(tree.blockers), "yellow")
+    labels = _blocker_labels(tree)
+    style = "cyan" if labels == ["squash-merged (review)"] else "yellow"
+    return Text(", ".join(labels), style)
 
 
 def changes(t):
@@ -212,6 +220,7 @@ def render_csv(trees):
             "untracked",
             "ignored",
             "merged",
+            "squash_merged",
             "candidate",
             "primary",
             "blockers",
@@ -239,6 +248,7 @@ def render_csv(trees):
             t.untracked,
             t.ignored,
             "" if t.merged is None else ("true" if t.merged else "false"),
+            "" if t.squash_merged is None else ("true" if t.squash_merged else "false"),
             "true" if t.candidate else "false",
             "true" if t.primary else "false",
             "; ".join(t.blockers),
@@ -774,6 +784,11 @@ def main(
         False, "--markdown", help="Print a Markdown table inventory."
     ),
     no_color: bool = typer.Option(False, "--no-color", help="Disable ANSI colors."),
+    check_squash: bool = typer.Option(
+        False,
+        "--check-squash",
+        help="Check clean unmerged branches for squash-merged or patch-equivalent commits.",
+    ),
     version: bool = typer.Option(
         False,
         "--version",
@@ -809,6 +824,7 @@ def main(
                 linked,
                 sort is not None,
                 reverse,
+                check_squash,
             ]
         ):
             raise GitError("Use --remove separately from display and filter options.")
@@ -846,7 +862,7 @@ def main(
             if errors:
                 raise typer.Exit(1)
             return
-        trees, errors = scan_many(roots, base, linked, depth)
+        trees, errors = scan_many(roots, base, linked, depth, check_squash=check_squash)
         now = int(time.time())
         if target:
             if errors:
