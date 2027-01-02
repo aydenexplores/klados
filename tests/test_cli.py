@@ -1422,3 +1422,25 @@ def test_size_cli_display_stats_and_exports(
     assert (
         cli.format_size(by_branch["feat/big-candidate"]["size_bytes"]) in md_res.stdout
     )
+
+
+def test_package_py_typed_and_annotations() -> None:
+    import importlib.resources
+    import inspect
+
+    from klados import inventory
+
+    assert importlib.resources.files("klados").joinpath("py.typed").is_file()
+
+    for module in (inventory, cli):
+        for name, obj in vars(module).items():
+            if not inspect.isfunction(obj) or obj.__module__ != module.__name__:
+                continue
+            sig = inspect.signature(obj)
+            assert sig.return_annotation is not inspect.Signature.empty, (
+                f"{module.__name__}.{name} missing return annotation"
+            )
+            for param in sig.parameters.values():
+                assert param.annotation is not inspect.Parameter.empty, (
+                    f"{module.__name__}.{name}({param.name}) missing annotation"
+                )

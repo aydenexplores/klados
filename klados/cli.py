@@ -7,11 +7,13 @@ import os
 import sys
 import time
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from pathlib import Path
+from typing import Any
 from unicodedata import category
 
 import typer
@@ -24,6 +26,8 @@ from rich.text import Text
 from . import __version__
 from .inventory import (
     GitError,
+    PruneEntry,
+    Tree,
     git,
     local_upstreams,
     prune_preview_many,
@@ -52,7 +56,7 @@ _UNKNOWN_FILES_BLOCKERS = (
 )
 
 
-def _sort_value(tree, sort_by, now):
+def _sort_value(tree: Tree, sort_by: SortKey, now: int) -> int | tuple[str, str] | None:
     if sort_by is SortKey.age:
         return None if tree.last is None else now - tree.last
     if sort_by is SortKey.ahead:
@@ -70,7 +74,7 @@ def _sort_value(tree, sort_by, now):
     return tree.created
 
 
-def _tree_tie_key(tree):
+def _tree_tie_key(tree: Tree) -> tuple[str, str, str, str, str]:
     return (
         Path(tree.repo).name.casefold(),
         tree.repo,
@@ -80,13 +84,15 @@ def _tree_tie_key(tree):
     )
 
 
-def sort_trees(trees, sort_by, reverse, now):
+def sort_trees(
+    trees: Sequence[Tree], sort_by: SortKey | None, reverse: bool, now: int
+) -> list[Tree]:
     """Order worktrees deterministically, keeping unknown values last."""
     if sort_by is None:
         return list(reversed(trees)) if reverse else list(trees)
     ordered = sorted(trees, key=_tree_tie_key)
-    present = []
-    missing = []
+    present: list[tuple[Any, Tree]] = []
+    missing: list[Tree] = []
     for tree in ordered:
         value = _sort_value(tree, sort_by, now)
         if value is None:
@@ -97,13 +103,13 @@ def sort_trees(trees, sort_by, reverse, now):
     return [tree for _, tree in present] + missing
 
 
-def literal(value):
+def literal(value: object) -> str:
     return "".join(
         c if category(c) not in ("Cc", "Cf", "Cs") else "?" for c in str(value)
     )
 
 
-def age(stamp, now):
+def age(stamp: int | None, now: int) -> str:
     if stamp is None:
         return "—"
     seconds = max(0, now - stamp)
@@ -113,17 +119,17 @@ def age(stamp, now):
     return "now"
 
 
-def date(stamp):
+def date(stamp: int | None) -> str:
     return datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m-%d") if stamp else "—"
 
 
-def _blocker_labels(tree):
+def _blocker_labels(tree: Tree) -> list[str]:
     if not tree.squash_merged:
         return tree.blockers
     return ["squash-merged (review)" if b == "unmerged" else b for b in tree.blockers]
 
 
-def reason_text(tree):
+def reason_text(tree: Tree) -> str:
     if tree.candidate:
         return "candidate"
     if tree.primary and "inspection failed" not in tree.blockers:
@@ -131,7 +137,7 @@ def reason_text(tree):
     return ", ".join(_blocker_labels(tree))
 
 
-def reason(tree):
+def reason(tree: Tree) -> Text:
     if tree.candidate:
         return Text("candidate", "bold green")
     if tree.primary and "inspection failed" not in tree.blockers:
@@ -141,7 +147,7 @@ def reason(tree):
     return Text(", ".join(labels), style)
 
 
-def changes(t):
+def changes(t: Tree) -> str:
     labels = [("S", t.staged), ("M", t.modified), ("?", t.untracked), ("!", t.ignored)]
     if any(k in t.blockers for k in _UNKNOWN_FILES_BLOCKERS):
         return "—"
@@ -164,7 +170,9 @@ def format_size(size_bytes: int | None) -> str:
     return f"{value:.1f} TiB"
 
 
-def stats(trees, now, days, measure_size=False):
+def stats(
+    trees: Sequence[Tree], now: int, days: int, measure_size: bool = False
+) -> dict[str, int]:
     result = {
         "repositories": len({t.repo for t in trees}),
         "worktrees": len(trees),
@@ -186,11 +194,11 @@ def stats(trees, now, days, measure_size=False):
     return result
 
 
-def _strip_control_chars(value):
+def _strip_control_chars(value: object) -> str:
     return "".join(c for c in str(value) if category(c) not in ("Cc", "Cf", "Cs"))
 
 
-def _csv_cell(value):
+def _csv_cell(value: object) -> str:
     if value is None:
         return ""
     cleaned = _strip_control_chars(value)
@@ -199,11 +207,11 @@ def _csv_cell(value):
     return cleaned
 
 
-def _markdown_cell(value):
+def _markdown_cell(value: object) -> str:
     return _strip_control_chars(value).replace("\\", "\\\\").replace("|", "\\|")
 
 
-def _base_name(tree):
+def _base_name(tree: Tree) -> str:
     return (
         (tree.base or "unknown")
         .removeprefix("refs/heads/")
@@ -211,7 +219,7 @@ def _base_name(tree):
     )
 
 
-def _upstream_text(tree):
+def _upstream_text(tree: Tree) -> str:
     if tree.upstream is None:
         return ""
     if tree.upstream_gone:
@@ -221,11 +229,11 @@ def _upstream_text(tree):
     )
 
 
-def render_paths(trees):
+def render_paths(trees: Sequence[Tree]) -> str:
     return "\n".join(literal(t.path) for t in trees)
 
 
-def render_csv(trees):
+def render_csv(trees: Sequence[Tree]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(
@@ -289,7 +297,12 @@ def render_csv(trees):
     return buf.getvalue().rstrip("\n")
 
 
-def render_markdown(trees, now, detail=False, measure_size=False):
+def render_markdown(
+    trees: Sequence[Tree],
+    now: int,
+    detail: bool = False,
+    measure_size: bool = False,
+) -> str:
     headers = [
         "Project",
         "Branch",
@@ -338,7 +351,7 @@ def render_markdown(trees, now, detail=False, measure_size=False):
     return "\n".join(lines)
 
 
-def _render_prune_entries(c, prune_entries):
+def _render_prune_entries(c: Console, prune_entries: Sequence[PruneEntry]) -> None:
     for p in prune_entries:
         c.print(
             Text.assemble(
@@ -358,7 +371,9 @@ def _render_prune_entries(c, prune_entries):
         )
 
 
-def render_prune_preview(c, prune_entries, repo_count: int):
+def render_prune_preview(
+    c: Console, prune_entries: Sequence[PruneEntry], repo_count: int
+) -> None:
     c.print()
     c.print(
         Text.assemble(
@@ -400,16 +415,16 @@ def render_prune_preview(c, prune_entries, repo_count: int):
 
 
 def render(
-    c,
-    trees,
-    now,
-    days=30,
-    detail=False,
-    summary=False,
-    preview=False,
-    prune_entries=None,
-    measure_size=False,
-):
+    c: Console,
+    trees: Sequence[Tree],
+    now: int,
+    days: int = 30,
+    detail: bool = False,
+    summary: bool = False,
+    preview: bool = False,
+    prune_entries: Sequence[PruneEntry] | None = None,
+    measure_size: bool = False,
+) -> None:
     s = stats(trees, now, days, measure_size=measure_size)
     c.print()
     c.print(
@@ -424,7 +439,7 @@ def render(
         )
     )
     c.print(Rule(style="dim"))
-    header_parts = [
+    header_parts: list[str | tuple[str, str]] = [
         ("  " + str(s["candidates"]), "bold green"),
         " candidates    ",
         (str(s["merged"]), "bold cyan"),
@@ -446,7 +461,7 @@ def render(
     if not trees:
         c.print("  No matching worktrees.", style="dim")
     elif summary:
-        t = Table(
+        summary_table = Table(
             box=box.SIMPLE_HEAD, expand=True, header_style="dim", border_style="dim"
         )
         keys = ["worktrees", "merged", "unmerged", "changed", "stale", "candidates"]
@@ -462,17 +477,19 @@ def render(
         if measure_size:
             labels.append("Size")
         for label in labels:
-            t.add_column(label, justify="left" if label == "Project" else "right")
+            summary_table.add_column(
+                label, justify="left" if label == "Project" else "right"
+            )
         for repo in dict.fromkeys(t.repo for t in trees):
             repo_trees = [r for r in trees if r.repo == repo]
             counts = stats(repo_trees, now, days, measure_size=measure_size)
-            row = [Text(literal(Path(repo).name), style="bold")]
+            row: list[str | Text] = [Text(literal(Path(repo).name), style="bold")]
             row.extend(str(counts[k]) for k in keys)
             if measure_size:
                 known = [r.size_bytes for r in repo_trees if r.size_bytes is not None]
                 row.append(format_size(sum(known) if known else None))
-            t.add_row(*row)
-        c.print(t)
+            summary_table.add_row(*row)
+        c.print(summary_table)
         blockers = Counter(b for tree in trees for b in tree.blockers)
         if blockers:
             c.print("  Reasons to keep", style="bold")
@@ -614,11 +631,11 @@ def render(
     c.print()
 
 
-def check_contents(path):
+def check_contents(path: Path) -> None:
     """Git can overlook empty directories or inaccessible, ignored content."""
     tracked = {item for item in git(path, "ls-files", "-z").split("\0") if item}
 
-    def fail(error):
+    def fail(error: OSError) -> None:
         raise error
 
     for root, dirs, files in os.walk(path, onerror=fail):
@@ -635,7 +652,7 @@ def check_contents(path):
                 raise GitError("Extra files found. Review again.")
 
 
-def remove(target, trees, base):
+def remove(target: Path, trees: Sequence[Tree], base: str | None) -> None:
     if target.is_symlink():
         raise GitError("Refusing removal through a symlink.")
     # Windows normalizes "missing/.." before checking the filesystem.
@@ -668,7 +685,9 @@ def remove(target, trees, base):
         raise GitError("Worktree or base changed. Review again.")
     check_contents(path)
     if (
-        git(path, "rev-parse", "HEAD") != chosen.head
+        not chosen.base
+        or not chosen.base_sha
+        or git(path, "rev-parse", "HEAD") != chosen.head
         or git(path, "symbolic-ref", "HEAD") != "refs/heads/" + chosen.branch
         or git(chosen.repo, "rev-parse", "--verify", chosen.base) != chosen.base_sha
     ):
@@ -687,7 +706,7 @@ def match_repo(repo_path: str, pattern: str) -> bool:
 
 
 def matches_filters(
-    tree,
+    tree: Tree,
     now: int,
     days: int,
     *,
@@ -725,7 +744,7 @@ def matches_filters(
 
 
 def matches_prune_filters(
-    entry,
+    entry: PruneEntry,
     *,
     repos: list[str] | None = None,
     branches: list[str] | None = None,
@@ -741,7 +760,9 @@ def matches_prune_filters(
     return True
 
 
-def sort_prune_entries(entries, reverse: bool):
+def sort_prune_entries(
+    entries: Sequence[PruneEntry], reverse: bool
+) -> list[PruneEntry]:
     ordered = sorted(
         entries,
         key=lambda item: (
@@ -762,11 +783,11 @@ def _version_callback(value: bool) -> None:
 
 @app.command()
 def main(
-    paths: list[Path] = typer.Argument(
+    paths: list[Path] | None = typer.Argument(
         None,
         help="Repositories or parents of repositories (default: current directory).",
     ),
-    base: str = typer.Option(
+    base: str | None = typer.Option(
         None, help="Compare with this local or remote-tracking branch."
     ),
     linked: bool = typer.Option(
@@ -787,10 +808,10 @@ def main(
     missing: bool = typer.Option(
         False, "--missing", help="Only worktrees whose checkout directory is missing."
     ),
-    repo: list[str] = typer.Option(
+    repo: list[str] | None = typer.Option(
         None, "--repo", help="Filter by repository name or path glob (repeatable)."
     ),
-    branch: list[str] = typer.Option(
+    branch: list[str] | None = typer.Option(
         None, "--branch", help="Filter by branch name glob (repeatable)."
     ),
     safe: bool = typer.Option(False, "--safe", help="Show cleanup candidates only."),
@@ -821,7 +842,7 @@ def main(
         help="Sort worktrees by age, ahead, behind, branch, repo, files, or created.",
     ),
     reverse: bool = typer.Option(False, "--reverse", help="Reverse the sort order."),
-    target: Path = typer.Option(
+    target: Path | None = typer.Option(
         None,
         "--remove",
         help="Remove a single candidate after interactive confirmation.",
@@ -857,7 +878,7 @@ def main(
         is_eager=True,
         help="Show the version and exit.",
     ),
-):
+) -> None:
     """Review Git worktrees across trusted local repositories. No fetch or automatic deletion."""
     try:
         if sum([machine, paths_only, csv_out, markdown]) > 1:
@@ -970,7 +991,7 @@ def main(
         if machine or details or csv_out:
             local_upstreams(trees)
         if machine:
-            payload = {
+            payload: dict[str, Any] = {
                 "stats": stats(trees, now, days, measure_size=size),
                 "worktrees": [asdict(t) for t in trees],
                 "errors": errors,
