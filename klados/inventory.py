@@ -314,7 +314,8 @@ def _directory_size_bytes(path: Path) -> int | None:
             for entry in entries:
                 if entry.is_symlink():
                     continue
-                st = entry.stat(follow_symlinks=False)
+                # Windows DirEntry.stat() returns zero for device, inode and link count.
+                st = os.lstat(entry.path)
                 if stat.S_ISLNK(st.st_mode):
                     continue
                 if st.st_dev != root_dev or os.path.ismount(entry.path):

@@ -1601,3 +1601,39 @@ def test_measure_size_is_opt_in_and_skips_symlinks_and_mounts(
     with pytest.raises(GitError):
         cli.remove(clean_wt, failed_trees, None)
     assert clean_wt.exists()
+
+
+def test_size_with_windows_direntry_metadata(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from klados.inventory import _directory_size_bytes
+
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"12345")
+    alias = tmp_path / "alias"
+    alias.hardlink_to(payload)
+    real_scandir = os.scandir
+
+    @contextmanager
+    def windows_scandir(path):
+        with real_scandir(path) as entries:
+            # Windows DirEntry.stat() omits device, inode and link count.
+            cached = SimpleNamespace(
+                st_dev=0,
+                st_ino=0,
+                st_nlink=0,
+                st_mode=payload.stat().st_mode,
+                st_size=5,
+            )
+            yield [
+                SimpleNamespace(
+                    path=entry.path,
+                    is_symlink=entry.is_symlink,
+                    stat=lambda **kwargs: cached,
+                )
+                for entry in entries
+            ]
+
+    monkeypatch.setattr(os, "scandir", windows_scandir)
+    assert _directory_size_bytes(tmp_path) == 5
