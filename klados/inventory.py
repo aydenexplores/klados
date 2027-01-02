@@ -4,14 +4,20 @@ import os
 import re
 import stat
 import subprocess
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal, overload
 
 
 class GitError(RuntimeError):
     pass
 
+
+BaseInfo = tuple[str | None, str | None, str | None, str | None]
+_InspectJob = tuple[Path, Path, BaseInfo, dict[str, str], bool, bool, bool]
+_RepoRecord = tuple[Path, Path, Path, list[dict[str, str]]]
 
 _SYNTHETIC_IDENTITY = {
     "GIT_AUTHOR_NAME": "klados",
@@ -21,7 +27,43 @@ _SYNTHETIC_IDENTITY = {
 }
 
 
-def git(path, *args, optional=False, combine_output=False, extra_env=None):
+@overload
+def git(
+    path: str | os.PathLike[str],
+    *args: str,
+    optional: Literal[False] = False,
+    combine_output: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> str: ...
+
+
+@overload
+def git(
+    path: str | os.PathLike[str],
+    *args: str,
+    optional: Literal[True],
+    combine_output: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> str | None: ...
+
+
+@overload
+def git(
+    path: str | os.PathLike[str],
+    *args: str,
+    optional: bool,
+    combine_output: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> str | None: ...
+
+
+def git(
+    path: str | os.PathLike[str],
+    *args: str,
+    optional: bool = False,
+    combine_output: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> str | None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_OPTIONAL_LOCKS="0",
@@ -71,12 +113,12 @@ def git(path, *args, optional=False, combine_output=False, extra_env=None):
     return os.fsdecode(proc.stdout.removesuffix(b"\n"))
 
 
-def common(path):
+def common(path: str | os.PathLike[str]) -> Path:
     value = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
     return Path(value).resolve(strict=True)
 
 
-def is_bare_repo(path):
+def is_bare_repo(path: Path) -> bool:
     return (
         (path / "HEAD").is_file()
         and (path / "objects").is_dir()
@@ -84,11 +126,11 @@ def is_bare_repo(path):
     )
 
 
-def is_repo_dir(path):
+def is_repo_dir(path: Path) -> bool:
     return (path / ".git").exists() or is_bare_repo(path)
 
 
-def discover(root, depth=1):
+def discover(root: Path, depth: int = 1) -> list[Path]:
     if depth < 1:
         raise GitError("Depth must be at least 1.")
     if not root.is_dir():
@@ -96,8 +138,8 @@ def discover(root, depth=1):
     if is_repo_dir(root) or git(root, "rev-parse", "--git-dir", optional=True):
         return [root]
 
-    def walk(folder, remaining):
-        found = []
+    def walk(folder: Path, remaining: int) -> list[Path]:
+        found: list[Path] = []
         for entry in sorted(folder.iterdir()):
             if entry.is_symlink() or not entry.is_dir() or entry.name == ".git":
                 continue
@@ -110,9 +152,9 @@ def discover(root, depth=1):
     return walk(root, depth)
 
 
-def records(value):
+def records(value: str) -> Iterator[dict[str, str]]:
     for entry in value.rstrip("\0").split("\0\0"):
-        fields = {}
+        fields: dict[str, str] = {}
         for line in entry.split("\0"):
             key, _, data = line.partition(" ")
             fields[key] = data
@@ -121,7 +163,7 @@ def records(value):
         yield fields
 
 
-def remote_branch_name(root, ref):
+def remote_branch_name(root: Path, ref: str) -> str | None:
     if not ref.startswith("refs/remotes/"):
         return None
     remotes = (git(root, "remote", optional=True) or "").splitlines()
@@ -132,7 +174,7 @@ def remote_branch_name(root, ref):
     return ref.removeprefix("refs/remotes/").partition("/")[2] or None
 
 
-def base_ref(root, requested):
+def base_ref(root: Path, requested: str | None) -> BaseInfo:
     if requested:
         choices = (
             [requested]
@@ -144,7 +186,7 @@ def base_ref(root, requested):
             root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", optional=True
         )
         choices = [remote] if remote else ["refs/heads/main", "refs/heads/master"]
-    found = []
+    found: list[tuple[str, str]] = []
     for ref in choices:
         if (
             not ref.startswith(("refs/heads/", "refs/remotes/"))
@@ -203,9 +245,9 @@ class PruneEntry:
     branch: str | None = None
 
 
-def local_upstreams(trees):
+def local_upstreams(trees: Sequence[Tree]) -> None:
     """Fill tracking fields separately from cleanup inspection; never fetch."""
-    by_repo = {}
+    by_repo: dict[str, dict[tuple[str, str], Tree]] = {}
     for tree in trees:
         if "detached" not in tree.blockers and tree.head.strip("0"):
             by_repo.setdefault(tree.repo, {})[
@@ -227,31 +269,31 @@ def local_upstreams(trees):
             if len(fields) != 4:
                 continue
             branch, head, upstream, track = fields
-            tree = wanted.get((branch, head))
-            if tree is None or not upstream:
+            matched = wanted.get((branch, head))
+            if matched is None or not upstream:
                 continue
             match = re.fullmatch(
                 r"\[(?:ahead (\d+)(?:, behind (\d+))?|behind (\d+))\]", track
             )
             if track not in ("", "[gone]") and not match:
                 continue
-            tree.upstream = upstream
-            tree.upstream_gone = track == "[gone]"
-            if not tree.upstream_gone:
+            matched.upstream = upstream
+            matched.upstream_gone = track == "[gone]"
+            if not matched.upstream_gone:
                 ahead, behind_after_ahead, behind_only = (
                     match.groups() if match else (None, None, None)
                 )
-                tree.upstream_ahead = int(ahead or 0)
-                tree.upstream_behind = int(behind_after_ahead or behind_only or 0)
+                matched.upstream_ahead = int(ahead or 0)
+                matched.upstream_behind = int(behind_after_ahead or behind_only or 0)
 
 
-def head_times(metadata):
+def head_times(metadata: Path) -> tuple[int | None, int | None]:
     # The oldest retained HEAD log entry is an estimate, never a branch commit date.
     log = metadata / "logs" / "HEAD"
     if not log.is_file():
         return None, None
 
-    def stamp(line):
+    def stamp(line: bytes) -> int | None:
         match = re.search(rb" (\d+) [+-]\d{4}$", line.partition(b"\t")[0])
         return int(match[1]) if match else None
 
@@ -269,14 +311,14 @@ def head_times(metadata):
             size *= 2
 
 
-def _all_cherry_applied(output):
+def _all_cherry_applied(output: str | None) -> bool:
     if not output:
         return False
     lines = [line for line in output.splitlines() if line]
     return bool(lines) and all(line.startswith("- ") for line in lines)
 
 
-def _is_squash_merged(root, base_sha, head):
+def _is_squash_merged(root: Path, base_sha: str, head: str) -> bool | None:
     """Detect cherry-picked, rebased, or squash-merged changes without mutating refs."""
     try:
         if _all_cherry_applied(git(root, "cherry", base_sha, head, optional=True)):
@@ -307,7 +349,7 @@ def _directory_size_bytes(path: Path) -> int | None:
     root_dev = root_stat.st_dev
     total = 0
     seen_inodes: set[tuple[int, int]] = set()
-    stack = [path]
+    stack: list[Path] = [path]
     while stack:
         current = stack.pop()
         with os.scandir(current) as entries:
@@ -333,8 +375,14 @@ def _directory_size_bytes(path: Path) -> int | None:
 
 
 def inspect(
-    root, registry, base, record, primary, check_squash=False, measure_size=False
-):
+    root: Path,
+    registry: Path,
+    base: BaseInfo,
+    record: dict[str, str],
+    primary: bool,
+    check_squash: bool = False,
+    measure_size: bool = False,
+) -> Tree:
     path = Path(record["worktree"])
     ref = record.get("branch", "")
     base_name, base_sha, base_branch, base_blocker = base
@@ -391,7 +439,7 @@ def inspect(
         tree.created, tree.last = head_times(metadata)
         if tree.created is None:
             birth = getattr(metadata.stat(), "st_birthtime", None)
-            if birth:
+            if isinstance(birth, (int, float)) and birth:
                 tree.created = int(birth)
         if tree.head and tree.head.strip("0"):
             if tree.last is None:
@@ -495,10 +543,12 @@ def inspect(
     return tree
 
 
-def _discover_repos(roots, depth=1):
-    errors = []
-    repos = []
-    seen = set()
+def _discover_repos(
+    roots: Sequence[Path], depth: int = 1
+) -> tuple[list[_RepoRecord], list[str]]:
+    errors: list[str] = []
+    repos: list[_RepoRecord] = []
+    seen: set[Path] = set()
     for directory in (
         directory for root in roots for directory in discover(root, depth)
     ):
@@ -557,7 +607,7 @@ def prune_entries_for_repo(main: Path, registry: Path) -> list[PruneEntry]:
         "--verbose",
         combine_output=True,
     )
-    found = []
+    found: list[PruneEntry] = []
     for line in output.splitlines():
         line = line.strip()
         if not line.startswith("Removing "):
@@ -580,14 +630,16 @@ def prune_entries_for_repo(main: Path, registry: Path) -> list[PruneEntry]:
     return found
 
 
-def prune_preview(root, depth=1):
+def prune_preview(root: Path, depth: int = 1) -> tuple[list[PruneEntry], list[str]]:
     return prune_preview_many([root], depth)
 
 
-def prune_preview_many(roots, depth=1):
+def prune_preview_many(
+    roots: Sequence[Path], depth: int = 1
+) -> tuple[list[PruneEntry], list[str]]:
     """Collect read-only prune-preview entries across all discovered repositories."""
     repos, errors = _discover_repos(roots, depth)
-    entries = []
+    entries: list[PruneEntry] = []
     for _, main, registry, _ in repos:
         try:
             entries.extend(prune_entries_for_repo(main, registry))
@@ -596,9 +648,18 @@ def prune_preview_many(roots, depth=1):
     return entries, errors
 
 
+def _inspect_job(job: _InspectJob) -> Tree:
+    return inspect(*job)
+
+
 def scan(
-    root, requested=None, linked=False, depth=1, check_squash=False, measure_size=False
-):
+    root: Path,
+    requested: str | None = None,
+    linked: bool = False,
+    depth: int = 1,
+    check_squash: bool = False,
+    measure_size: bool = False,
+) -> tuple[list[Tree], list[str]]:
     return scan_many(
         [root],
         requested,
@@ -610,10 +671,15 @@ def scan(
 
 
 def scan_many(
-    roots, requested=None, linked=False, depth=1, check_squash=False, measure_size=False
-):
+    roots: Sequence[Path],
+    requested: str | None = None,
+    linked: bool = False,
+    depth: int = 1,
+    check_squash: bool = False,
+    measure_size: bool = False,
+) -> tuple[list[Tree], list[str]]:
     repos, errors = _discover_repos(roots, depth)
-    jobs = []
+    jobs: list[_InspectJob] = []
     for directory, main, registry, entries in repos:
         try:
             base = base_ref(directory, requested)
@@ -625,7 +691,7 @@ def scan_many(
         except (OSError, GitError) as exc:
             errors.append(str(exc))
     with ThreadPoolExecutor(max_workers=6) as pool:
-        trees = list(pool.map(lambda job: inspect(*job), jobs))
+        trees = list(pool.map(_inspect_job, jobs))
     for t in trees:
         if "inspection failed" in t.blockers or "mismatched checkout" in t.blockers:
             errors.append(f"Incomplete inspection of {t.path}")

@@ -7,6 +7,7 @@ uv sync --locked
 uv run klados --help
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy klados
 uv run pytest -q
 uv audit --locked
 uv build --no-sources
