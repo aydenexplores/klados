@@ -2,6 +2,7 @@
 
 import os
 import re
+import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -189,6 +190,7 @@ class Tree:
     upstream_behind: int | None = None
     lock_reason: str | None = None
     prunable_reason: str | None = None
+    size_bytes: int | None = None
 
 
 @dataclass
@@ -297,7 +299,42 @@ def _is_squash_merged(root, base_sha, head):
         return None
 
 
-def inspect(root, registry, base, record, primary, check_squash=False):
+def _directory_size_bytes(path: Path) -> int | None:
+    """Walk path without following symlinks or crossing mount points."""
+    root_stat = os.lstat(path)
+    if stat.S_ISLNK(root_stat.st_mode):
+        return None
+    root_dev = root_stat.st_dev
+    total = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                # Windows DirEntry.stat() returns zero for device, inode and link count.
+                st = os.lstat(entry.path)
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if st.st_dev != root_dev or os.path.ismount(entry.path):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(Path(entry.path))
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink > 1 and st.st_ino:
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_inodes:
+                            continue
+                        seen_inodes.add(key)
+                    total += st.st_size
+    return total
+
+
+def inspect(
+    root, registry, base, record, primary, check_squash=False, measure_size=False
+):
     path = Path(record["worktree"])
     ref = record.get("branch", "")
     base_name, base_sha, base_branch, base_blocker = base
@@ -450,6 +487,8 @@ def inspect(root, registry, base, record, primary, check_squash=False):
             cwd = Path.cwd().resolve()
             if path.resolve() in (cwd, *cwd.parents):
                 reasons.append("in use here")
+        if measure_size:
+            tree.size_bytes = _directory_size_bytes(path)
     except (OSError, GitError, ValueError):
         reasons.append("inspection failed")
     tree.candidate = tree.merged is True and not reasons
@@ -557,18 +596,29 @@ def prune_preview_many(roots, depth=1):
     return entries, errors
 
 
-def scan(root, requested=None, linked=False, depth=1, check_squash=False):
-    return scan_many([root], requested, linked, depth, check_squash=check_squash)
+def scan(
+    root, requested=None, linked=False, depth=1, check_squash=False, measure_size=False
+):
+    return scan_many(
+        [root],
+        requested,
+        linked,
+        depth,
+        check_squash=check_squash,
+        measure_size=measure_size,
+    )
 
 
-def scan_many(roots, requested=None, linked=False, depth=1, check_squash=False):
+def scan_many(
+    roots, requested=None, linked=False, depth=1, check_squash=False, measure_size=False
+):
     repos, errors = _discover_repos(roots, depth)
     jobs = []
     for directory, main, registry, entries in repos:
         try:
             base = base_ref(directory, requested)
             jobs.extend(
-                (main, registry, base, entry, i == 0, check_squash)
+                (main, registry, base, entry, i == 0, check_squash, measure_size)
                 for i, entry in enumerate(entries)
                 if i or not linked
             )

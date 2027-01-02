@@ -148,8 +148,24 @@ def changes(t):
     return " ".join(f"{k}{v}" for k, v in labels if v) or "clean"
 
 
-def stats(trees, now, days):
-    return {
+def format_size(size_bytes: int | None) -> str:
+    """Format a byte count using binary IEC units."""
+    if size_bytes is None:
+        return "—"
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    value = float(size_bytes)
+    for unit in ("KiB", "MiB", "GiB"):
+        value /= 1024.0
+        if value < 1024 or unit == "GiB":
+            return (
+                f"{value:.1f} {unit}" if value < 1024 else f"{value / 1024.0:.1f} TiB"
+            )
+    return f"{value:.1f} TiB"
+
+
+def stats(trees, now, days, measure_size=False):
+    result = {
         "repositories": len({t.repo for t in trees}),
         "worktrees": len(trees),
         "merged": sum(t.merged is True for t in trees),
@@ -160,6 +176,14 @@ def stats(trees, now, days):
             t.last is not None and now - t.last >= days * 86400 for t in trees
         ),
     }
+    if measure_size:
+        result["size_bytes"] = sum(
+            t.size_bytes for t in trees if t.size_bytes is not None
+        )
+        result["reclaimable_bytes"] = sum(
+            t.size_bytes for t in trees if t.candidate and t.size_bytes is not None
+        )
+    return result
 
 
 def _strip_control_chars(value):
@@ -230,6 +254,7 @@ def render_csv(trees):
             "upstream_behind",
             "lock_reason",
             "prunable_reason",
+            "size_bytes",
         ]
     )
     for t in trees:
@@ -258,12 +283,13 @@ def render_csv(trees):
             t.upstream_behind,
             t.lock_reason,
             t.prunable_reason,
+            t.size_bytes,
         ]
         writer.writerow([_csv_cell(v) for v in row])
     return buf.getvalue().rstrip("\n")
 
 
-def render_markdown(trees, now, detail=False):
+def render_markdown(trees, now, detail=False, measure_size=False):
     headers = [
         "Project",
         "Branch",
@@ -272,8 +298,10 @@ def render_markdown(trees, now, detail=False):
         "Ahead / Behind",
         "Merged",
         "Files",
-        "Review",
     ]
+    if measure_size:
+        headers.append("Size")
+    headers.append("Review")
     if detail:
         headers.extend(["Path", "Commit", "Base", "Upstream", "Lock", "Prunable"])
     lines = [
@@ -291,8 +319,10 @@ def render_markdown(trees, now, detail=False):
             ahead_behind,
             merged_str,
             changes(t),
-            reason_text(t),
         ]
+        if measure_size:
+            cells.append(format_size(t.size_bytes))
+        cells.append(reason_text(t))
         if detail:
             cells.extend(
                 [
@@ -378,8 +408,9 @@ def render(
     summary=False,
     preview=False,
     prune_entries=None,
+    measure_size=False,
 ):
-    s = stats(trees, now, days)
+    s = stats(trees, now, days, measure_size=measure_size)
     c.print()
     c.print(
         Text.assemble(
@@ -393,18 +424,25 @@ def render(
         )
     )
     c.print(Rule(style="dim"))
-    c.print(
-        Text.assemble(
-            ("  " + str(s["candidates"]), "bold green"),
-            " candidates    ",
-            (str(s["merged"]), "bold cyan"),
-            " merged    ",
-            (str(s["changed"]), "bold yellow"),
-            " changed    ",
-            (str(s["stale"]), "bold"),
-            f" quiet {days}d+",
+    header_parts = [
+        ("  " + str(s["candidates"]), "bold green"),
+        " candidates    ",
+        (str(s["merged"]), "bold cyan"),
+        " merged    ",
+        (str(s["changed"]), "bold yellow"),
+        " changed    ",
+        (str(s["stale"]), "bold"),
+        f" quiet {days}d+",
+    ]
+    if measure_size:
+        header_parts.extend(
+            [
+                "    ",
+                (format_size(s["reclaimable_bytes"]), "bold green"),
+                " reclaimable",
+            ]
         )
-    )
+    c.print(Text.assemble(*header_parts))
     if not trees:
         c.print("  No matching worktrees.", style="dim")
     elif summary:
@@ -412,7 +450,7 @@ def render(
             box=box.SIMPLE_HEAD, expand=True, header_style="dim", border_style="dim"
         )
         keys = ["worktrees", "merged", "unmerged", "changed", "stale", "candidates"]
-        for label in [
+        labels = [
             "Project",
             "Trees",
             "Merged",
@@ -420,14 +458,20 @@ def render(
             "Changed",
             "Quiet",
             "Candidates",
-        ]:
+        ]
+        if measure_size:
+            labels.append("Size")
+        for label in labels:
             t.add_column(label, justify="left" if label == "Project" else "right")
         for repo in dict.fromkeys(t.repo for t in trees):
-            counts = stats([r for r in trees if r.repo == repo], now, days)
-            t.add_row(
-                Text(literal(Path(repo).name), style="bold"),
-                *[str(counts[k]) for k in keys],
-            )
+            repo_trees = [r for r in trees if r.repo == repo]
+            counts = stats(repo_trees, now, days, measure_size=measure_size)
+            row = [Text(literal(Path(repo).name), style="bold")]
+            row.extend(str(counts[k]) for k in keys)
+            if measure_size:
+                known = [r.size_bytes for r in repo_trees if r.size_bytes is not None]
+                row.append(format_size(sum(known) if known else None))
+            t.add_row(*row)
         c.print(t)
         blockers = Counter(b for tree in trees for b in tree.blockers)
         if blockers:
@@ -451,9 +495,15 @@ def render(
         for col in (
             ["Project", "Branch"]
             + (["Created ≈", "HEAD", "↑ / ↓"] if wide else [])
-            + ["Merged", "Files", "Review"]
+            + ["Merged", "Files"]
+            + (["Size"] if measure_size else [])
+            + ["Review"]
         ):
-            table.add_column(col, overflow="fold")
+            table.add_column(
+                col,
+                justify="right" if col == "Size" else "left",
+                overflow="fold",
+            )
         for t in trees:
             merged = (
                 Text("yes", "green")
@@ -469,12 +519,14 @@ def render(
                 if wide
                 else []
             )
+            size_cell = [format_size(t.size_bytes)] if measure_size else []
             table.add_row(
                 Text(literal(Path(t.repo).name), "bold"),
                 Text(literal(t.branch), "cyan"),
                 *extra,
                 merged,
                 changes(t),
+                *size_cell,
                 reason(t),
             )
         c.print(table)
@@ -491,9 +543,12 @@ def render(
                         ("  " + literal(t.path), ""),
                     )
                 )
+                size_detail = (
+                    f"  ·  size {format_size(t.size_bytes)}" if measure_size else ""
+                )
                 c.print(
                     Text(
-                        f"  {t.head[:9]}  ·  base {literal(base)}  ·  created ≈ {date(t.created)}  ·  last HEAD {date(t.last)}",
+                        f"  {t.head[:9]}  ·  base {literal(base)}  ·  created ≈ {date(t.created)}  ·  last HEAD {date(t.last)}{size_detail}",
                         style="dim",
                     )
                 )
@@ -789,6 +844,11 @@ def main(
         "--check-squash",
         help="Check clean unmerged branches for squash-merged or patch-equivalent commits.",
     ),
+    size: bool = typer.Option(
+        False,
+        "--size",
+        help="Measure checkout disk usage and reclaimable candidate space.",
+    ),
     version: bool = typer.Option(
         False,
         "--version",
@@ -825,6 +885,7 @@ def main(
                 sort is not None,
                 reverse,
                 check_squash,
+                size,
             ]
         ):
             raise GitError("Use --remove separately from display and filter options.")
@@ -862,7 +923,14 @@ def main(
             if errors:
                 raise typer.Exit(1)
             return
-        trees, errors = scan_many(roots, base, linked, depth, check_squash=check_squash)
+        trees, errors = scan_many(
+            roots,
+            base,
+            linked,
+            depth,
+            check_squash=check_squash,
+            measure_size=size,
+        )
         now = int(time.time())
         if target:
             if errors:
@@ -903,7 +971,7 @@ def main(
             local_upstreams(trees)
         if machine:
             payload = {
-                "stats": stats(trees, now, days),
+                "stats": stats(trees, now, days, measure_size=size),
                 "worktrees": [asdict(t) for t in trees],
                 "errors": errors,
             }
@@ -920,7 +988,7 @@ def main(
             for error in errors:
                 typer.echo(literal(error), err=True)
         elif markdown:
-            typer.echo(render_markdown(trees, now, details))
+            typer.echo(render_markdown(trees, now, details, measure_size=size))
             for error in errors:
                 typer.echo(literal(error), err=True)
         else:
@@ -938,6 +1006,7 @@ def main(
                 summary,
                 clean,
                 prune_entries,
+                measure_size=size,
             )
             for error in errors:
                 typer.echo(literal(error), err=True)
